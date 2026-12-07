@@ -10,7 +10,7 @@
   python3 cat_server.py                 # nghe 127.0.0.1:8787
   python3 cat_server.py --test          # gọi thẳng model 1 lần để kiểm tra key/model/URL, rồi thoát
 
-  Biến tuỳ chọn: LLM_MODEL (mặc định gpt-4o-mini; cũng nhận OPENAI_MODEL), CAT_HOST, CAT_PORT, CAT_MIN_INTERVAL (giây, mặc định 60)
+  Biến tuỳ chọn: LLM_MODEL (mặc định gpt-4o-mini; cũng nhận OPENAI_MODEL), CAT_HOST, CAT_PORT, CAT_MIN_INTERVAL (giây giữa 2 lần gọi của MỖI client, mặc định 60), CAT_MAX_PER_MIN (trần chung toàn server, mặc định 30)
 
 POST /line  {"weekday": "thứ Hai", "time": "14:05", "window_title": "main.py - VS Code", "event": "greeting"|"periodic"}
          -> {"line": "Lại code à."}
@@ -19,8 +19,11 @@ Chỉ dùng thư viện chuẩn. Nhận đúng 3 trường trên, không lưu lo
 import hmac
 import json
 import os
+import re
 import sys
+import threading
 import time
+from collections import deque
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,8 +34,35 @@ BASE_URL = (os.environ.get("LLM_BASE_URL") or "https://api.openai.com").rstrip("
 TOKEN = (os.environ.get("CAT_SERVER_TOKEN") or "").strip() or None
 HOST = os.environ.get("CAT_HOST", "127.0.0.1")
 PORT = int(os.environ.get("CAT_PORT", "8787"))
-MIN_INTERVAL = float(os.environ.get("CAT_MIN_INTERVAL", "60"))   # chống spam: tối thiểu giữa 2 lần gọi OpenAI
-_last_call = 0.0
+MIN_INTERVAL = float(os.environ.get("CAT_MIN_INTERVAL", "60"))   # chống spam: tối thiểu giữa 2 lần gọi của CÙNG một client
+MAX_PER_MIN = int(os.environ.get("CAT_MAX_PER_MIN", "30"))       # trần chung cho cả server (bảo vệ chi phí), mọi client cộng lại
+_lock = threading.Lock()
+_last_by_client = {}              # client -> thời điểm gọi gần nhất
+_recent = deque()                 # thời điểm các lần gọi trong 60 giây gần đây (mọi client)
+
+
+def client_key(req, ip):
+    """Nhiều máy cùng mạng LAN ra Internet bằng một IP, nên phân biệt theo client_id do mèo tự sinh;
+    client cũ không gửi client_id thì rơi về IP."""
+    cid = re.sub(r"[^A-Za-z0-9_-]", "", str(req.get("client_id", "")))[:64]
+    return "id:" + cid if cid else "ip:" + ip
+
+
+def allow(key, now):
+    """Giới hạn riêng từng client (MIN_INTERVAL) + trần chung (MAX_PER_MIN). Thread-safe."""
+    with _lock:
+        while _recent and now - _recent[0] > 60:
+            _recent.popleft()
+        if len(_recent) >= MAX_PER_MIN:
+            return False
+        if now - _last_by_client.get(key, -1e12) < MIN_INTERVAL:
+            return False
+        _last_by_client[key] = now
+        _recent.append(now)
+        if len(_last_by_client) > 2000:                    # dọn client cũ cho khỏi phình bộ nhớ
+            for k in [k for k, t in _last_by_client.items() if now - t > MIN_INTERVAL]:
+                del _last_by_client[k]
+        return True
 
 SYSTEM = (
     "Em là một bé mèo desktop cực kỳ đáng yêu, hiền, hay nũng nịu và quan tâm chủ. "
@@ -84,7 +114,6 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_POST(self):
-        global _last_call
         if self.path != "/line":
             return self.reply(404, {"error": "not found"})
         if TOKEN:
@@ -107,10 +136,8 @@ class Handler(BaseHTTPRequestHandler):
             event = "greeting" if req.get("event") == "greeting" else "periodic"
         except (ValueError, TypeError):
             return self.reply(400, {"error": "bad json"})
-        now = time.monotonic()
-        if now - _last_call < MIN_INTERVAL:
+        if not allow(client_key(req, self.client_address[0]), time.monotonic()):
             return self.reply(429, {"error": "too frequent"})
-        _last_call = now
         try:
             line = ask_openai(weekday, hhmm, title, event)
         except Exception as e:  # noqa: BLE001
